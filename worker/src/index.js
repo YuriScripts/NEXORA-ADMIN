@@ -1,476 +1,610 @@
-const SESSION_TTL = 8 * 60 * 60;
-const ONLINE_TIMEOUT_MS = 90 * 1000;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+"use strict";
 
-function corsHeaders(origin, env) {
-  const headers = {
-    "Content-Type": "application/json",
-    "Cache-Control": "no-store",
-    "Vary": "Origin"
+const API = "https://nexora-admin-api.creyyllaguno.workers.dev";
+const PENDING_STORAGE_KEY = "nexora_admin_pending_keys_v1";
+const REFRESH_INTERVAL_MS = 30000;
+
+let token = sessionStorage.getItem("nexora_session");
+let refreshTimer = null;
+let loadingLicenses = false;
+let syncingPending = false;
+let lastGeneratedKey = "";
+let lastTrialKey = "";
+
+function loadPendingQueue() {
+  try {
+    const raw = localStorage.getItem(PENDING_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingQueue(list) {
+  try {
+    localStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify(list));
+  } catch {}
+}
+
+function generateFallbackKey(trial = false) {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  if (trial) return "NX-TRIAL-" + hex;
+  const extra = new Uint8Array(16);
+  crypto.getRandomValues(extra);
+  const bin = [...extra].map(b => String.fromCharCode(b)).join("");
+  return "NX-" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+
+function queueFallbackRecord(payload) {
+  const list = loadPendingQueue();
+  const key = generateFallbackKey(Boolean(payload.trial));
+  const now = Date.now();
+  const expiresAt = payload.lifetime
+    ? null
+    : new Date(now + (Number(payload.days || 1) * 86400000)).toISOString();
+
+  const rec = {
+    id: "pending-" + crypto.randomUUID(),
+    pendingSync: true,
+    owner: payload.trial ? "" : String(payload.owner || "").trim(),
+    trial: Boolean(payload.trial),
+    lifetime: !payload.trial && Boolean(payload.lifetime),
+    days: Number(payload.days || 1),
+    deviceLimit: payload.trial ? Number(payload.deviceLimit || 1) : 1,
+    licenseKey: key,
+    createdAt: new Date(now).toISOString(),
+    expiresAt,
+    revoked: false,
+    online: false,
+    deviceBound: false,
+    boundDeviceCount: 0,
+    cpu: null,
+    windows: null,
+    lastSeen: null,
+    lastHeartbeat: null
   };
 
-  if (origin && origin === env.ADMIN_ORIGIN) {
-    headers["Access-Control-Allow-Origin"] = origin;
-    headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
-    headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
-  }
-
-  return headers;
+  list.unshift(rec);
+  savePendingQueue(list);
+  return rec;
 }
 
-function json(data, status = 200, origin = null, env = {}) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: corsHeaders(origin, env)
-  });
-}
-
-function base64url(bytes) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-}
-
-function decodeBase64url(value) {
-  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
-  return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
-}
-
-async function importSigningKey(secret) {
-  return crypto.subtle.importKey(
-    "raw", encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]
+function exportPendingBackup() {
+  const blob = new Blob(
+    [JSON.stringify({ exportedAt: new Date().toISOString(), pending: loadPendingQueue() }, null, 2)],
+    { type: "application/json" }
   );
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "nexora-pending-keys.json";
+  a.click();
+  URL.revokeObjectURL(url);
+  status("licenseStatus", "Exported nexora-pending-keys.json backup.");
 }
 
-async function sign(data, secret) {
-  const key = await importSigningKey(secret);
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(data));
-  return base64url(new Uint8Array(signature));
-}
+async function api(path, method = "GET", body = null) {
+  const headers = {};
+  if (body !== null) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = "Bearer " + token;
 
-async function createToken(sid, secret) {
-  const payload = base64url(encoder.encode(JSON.stringify({
-    sid, exp: Math.floor(Date.now() / 1000) + SESSION_TTL
-  })));
-  return payload + "." + await sign(payload, secret);
-}
+  const response = await fetch(API + path, {
+    method,
+    headers,
+    body: body === null ? null : JSON.stringify(body),
+    cache: "no-store"
+  });
+  const data = await response.json().catch(() => ({ error: "Invalid server response." }));
 
-async function verifyToken(token, secret) {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 2) return null;
-    const [payload, signature] = parts;
-    const key = await importSigningKey(secret);
-    const valid = await crypto.subtle.verify(
-      "HMAC", key, decodeBase64url(signature), encoder.encode(payload)
-    );
-    if (!valid) return null;
-    const data = JSON.parse(decoder.decode(decodeBase64url(payload)));
-    if (!data.sid || !Number.isFinite(data.exp)) return null;
-    if (data.exp <= Math.floor(Date.now() / 1000)) return null;
-    return data;
-  } catch { return null; }
-}
-
-async function hashKey(value) {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  return [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, "0")).join("");
-}
-
-function generateKey(trial = false) {
-  const bytes = crypto.getRandomValues(new Uint8Array(12));
-  const characters = [...bytes].map(value => value.toString(16).padStart(2, "0")).join("").toUpperCase();
-  return trial ? "NX-TRIAL-" + characters : "NX-" + base64url(crypto.getRandomValues(new Uint8Array(32)));
-}
-
-// License keys are encrypted at rest for authenticated admin recovery.
-async function encryptionKey(secret) {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode("NEXORA-LICENSE-KEYS:" + secret));
-  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-}
-async function encryptLicenseKey(value, secret) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await encryptionKey(secret);
-  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoder.encode(value));
-  return { keyEncrypted: base64url(new Uint8Array(encrypted)), keyIv: base64url(iv) };
-}
-async function decryptLicenseKey(record, secret) {
-  if (!record || !record.keyEncrypted || !record.keyIv) return null;
-  try {
-    const key = await encryptionKey(secret);
-    const plain = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: decodeBase64url(record.keyIv) },
-      key, decodeBase64url(record.keyEncrypted)
-    );
-    return decoder.decode(plain);
-  } catch { return null; }
-}
-
-function cleanDeviceText(value, max = 120) {
-  if (typeof value !== "string") return null;
-  const clean = value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().replace(/\s+/g, " ");
-  return clean ? clean.slice(0, max) : null;
-}
-
-function constantTimeEqual(a, b) {
-  const x = encoder.encode(a);
-  const y = encoder.encode(b);
-  let difference = x.length ^ y.length;
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    difference |= (x[i] || 0) ^ (y[i] || 0);
-  }
-  return difference === 0;
-}
-
-async function authenticate(request, env) {
-  const header = request.headers.get("Authorization") || "";
-  if (!header.startsWith("Bearer ")) return false;
-  const data = await verifyToken(header.slice(7), env.SESSION_SECRET);
-  if (!data) return false;
-  return (await env.LICENSE_DB.get("session:" + data.sid)) === "admin";
-}
-
-function getBoundDevices(license) {
-  if (license.trial === true) {
-    return Array.isArray(license.deviceIds)
-      ? license.deviceIds
-      : (license.deviceId ? [license.deviceId] : []);
-  }
-  return license.deviceId ? [license.deviceId] : [];
-}
-
-function isOnline(license, now = Date.now()) {
-  if (!validLicense(license) || !license.lastHeartbeat) return false;
-  const heartbeatTime = Date.parse(license.lastHeartbeat);
-  return Number.isFinite(heartbeatTime) &&
-    heartbeatTime <= now + 5000 &&
-    now - heartbeatTime <= ONLINE_TIMEOUT_MS;
-}
-
-async function readLicenses(env) {
-  const result = await env.LICENSE_DB.list({ prefix: "license:", limit: 1000 });
-  const records = await Promise.all(result.keys.map(async entry => {
-    const value = await env.LICENSE_DB.get(entry.name, "json");
-    if (!value) return null;
-    const expired = !value.lifetime && (!value.expiresAt || Date.now() >= Date.parse(value.expiresAt));
-    const status = value.revoked ? "revoked" : expired ? "expired" : "active";
-    const licenseKey = await decryptLicenseKey(value, env.SESSION_SECRET);
-    const boundDevices = getBoundDevices(value);
-    const deviceLimit = value.trial === true
-      ? Math.min(1000, Math.max(1, Number.isInteger(value.deviceLimit) ? value.deviceLimit : 1))
-      : 1;
-    return {
-      ...value,
-      keyEncrypted: undefined,
-      keyIv: undefined,
-      licenseKey,
-      status,
-      online: isOnline(value),
-      deviceBound: boundDevices.length > 0,
-      boundDeviceCount: boundDevices.length,
-      deviceLimit
-    };
-  }));
-  return records.filter(Boolean).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-}
-
-function validDeviceId(value) {
-  return typeof value === "string" && /^[a-f0-9-]{36}$/i.test(value);
-}
-
-function validLicense(record) {
-  return Boolean(record && !record.revoked &&
-    (record.lifetime === true || (Number.isFinite(Date.parse(record.expiresAt)) &&
-    Date.now() < Date.parse(record.expiresAt))));
-}
-
-async function deleteHashMappings(env, id) {
-  let cursor;
-  do {
-    const options = { prefix: "hash:", limit: 1000 };
-    if (cursor) options.cursor = cursor;
-    const page = await env.LICENSE_DB.list(options);
-    for (const entry of page.keys) {
-      const mappedId = await env.LICENSE_DB.get(entry.name);
-      if (mappedId === id) await env.LICENSE_DB.delete(entry.name);
+  if (!response.ok) {
+    if (response.status === 401) {
+      token = null;
+      sessionStorage.removeItem("nexora_session");
     }
-    cursor = page.cursor;
-    if (page.list_complete) break;
-  } while (cursor);
+    const err = new Error(data.error || "HTTP " + response.status);
+    err.status = response.status;
+    throw err;
+  }
+  return data;
 }
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const origin = request.headers.get("Origin");
+function status(id, message) {
+  document.getElementById(id).textContent = message;
+}
 
+function showDashboard() {
+  document.getElementById("login").classList.add("hidden");
+  document.getElementById("dashboard").classList.remove("hidden");
+  startAutoRefresh();
+}
+
+function showLogin() {
+  stopAutoRefresh();
+  document.getElementById("login").classList.remove("hidden");
+  document.getElementById("dashboard").classList.add("hidden");
+}
+
+function startAutoRefresh() {
+  stopAutoRefresh();
+  refreshTimer = setInterval(() => {
+    if (token && !document.getElementById("dashboard").classList.contains("hidden")) {
+      loadLicenses(true);
+    }
+  }, REFRESH_INTERVAL_MS);
+}
+
+function stopAutoRefresh() {
+  if (refreshTimer !== null) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
+async function login() {
+  const button = document.getElementById("loginBtn");
+  const password = document.getElementById("password").value;
+  if (!password) {
+    status("loginStatus", "Enter administrator password.");
+    return;
+  }
+  button.disabled = true;
+  status("loginStatus", "Authenticating...");
+  try {
+    const result = await api("/api/login", "POST", { password });
+    if (!result.token) throw new Error("Missing session token.");
+    token = result.token;
+    sessionStorage.setItem("nexora_session", token);
+    document.getElementById("password").value = "";
+    await verifySession();
+  } catch (error) {
+    token = null;
+    sessionStorage.removeItem("nexora_session");
+    status("loginStatus", error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function verifySession() {
+  try {
+    await api("/api/admin/me");
+    showDashboard();
+    await loadLicenses();
+  } catch (error) {
+    token = null;
+    sessionStorage.removeItem("nexora_session");
+    showLogin();
+    status("loginStatus", "Session verification failed: " + error.message);
+  }
+}
+
+function toggleValidity() {
+  const lifetime = document.getElementById("validity").value === "lifetime";
+  const days = document.getElementById("days");
+  days.classList.toggle("hidden", lifetime);
+  days.required = !lifetime;
+}
+toggleValidity();
+
+async function copyText(value, button) {
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+  if (button) {
+    const old = button.textContent;
+    button.textContent = "COPIED";
+    setTimeout(() => (button.textContent = old), 1200);
+  }
+}
+
+function copyGeneratedKey() {
+  if (lastGeneratedKey) copyText(lastGeneratedKey, document.querySelector("#generatedKey button"));
+}
+
+function copyTrialKey() {
+  if (lastTrialKey) copyText(lastTrialKey, document.querySelector("#trialGeneratedKey button"));
+}
+
+async function createLicense() {
+  try {
+    const owner = document.getElementById("owner").value.trim();
+    const lifetime = document.getElementById("validity").value === "lifetime";
+    const days = Number(document.getElementById("days").value);
+    if (!owner) throw new Error("Enter a license owner.");
+    if (!lifetime && (!Number.isInteger(days) || days < 1 || days > 3650)) {
+      throw new Error("Enter a validity between 1 and 3650 days.");
+    }
+    const payload = { owner, days, lifetime };
     try {
-      if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET || !env.LICENSE_DB || !env.ADMIN_ORIGIN) {
-        return json({ error: "Server configuration incomplete." }, 500, origin, env);
-      }
-      if (env.SESSION_SECRET.length < 32) {
-        return json({ error: "Session secret must be at least 32 characters." }, 500, origin, env);
-      }
-      if (origin && origin !== env.ADMIN_ORIGIN) {
-        return json({ error: "Origin not allowed." }, 403, origin, env);
-      }
-      if (request.method === "OPTIONS") {
-        if (!origin || origin !== env.ADMIN_ORIGIN) return new Response(null, { status: 403 });
-        return new Response(null, {
-          status: 204,
-          headers: { ...corsHeaders(origin, env), "Access-Control-Max-Age": "600" }
-        });
-      }
-
-      /* ADMIN LOGIN */
-      if (request.method === "POST" && path === "/api/login") {
-        const body = await request.json();
-        const password = String(body.password || "");
-        if (!constantTimeEqual(password, env.ADMIN_PASSWORD)) {
-          return json({ error: "Invalid password." }, 401, origin, env);
-        }
-        const sid = crypto.randomUUID();
-        await env.LICENSE_DB.put("session:" + sid, "admin", { expirationTtl: SESSION_TTL });
-        const token = await createToken(sid, env.SESSION_SECRET);
-        return json({ success: true, token, expiresIn: SESSION_TTL }, 200, origin, env);
-      }
-
-      /* SESSION VERIFICATION */
-      if (request.method === "GET" && path === "/api/admin/me") {
-        if (!await authenticate(request, env)) {
-          return json({ error: "Unauthorized." }, 401, origin, env);
-        }
-        return json({ authenticated: true }, 200, origin, env);
-      }
-
-      /* LOGOUT */
-      if (request.method === "POST" && path === "/api/logout") {
-        const header = request.headers.get("Authorization") || "";
-        if (header.startsWith("Bearer ")) {
-          const data = await verifyToken(header.slice(7), env.SESSION_SECRET);
-          if (data) await env.LICENSE_DB.delete("session:" + data.sid);
-        }
-        return json({ success: true }, 200, origin, env);
-      }
-
-      /* PUBLIC LICENSE VALIDATION */
-      if (request.method === "POST" && path === "/api/validate") {
-        const body = await request.json();
-        const key = String(body.key || "").trim();
-        const deviceId = body.deviceId;
-        if (!key || key.length > 100 || !validDeviceId(deviceId)) {
-          return json({ valid: false, error: "Invalid license credentials." }, 400, origin, env);
-        }
-
-        const hash = await hashKey(key);
-        const id = await env.LICENSE_DB.get("hash:" + hash);
-        if (!id) return json({ valid: false, error: "Invalid license key." }, 403, origin, env);
-
-        const storageKey = "license:" + id;
-        const license = await env.LICENSE_DB.get(storageKey, "json");
-        if (!validLicense(license)) {
-          return json({ valid: false, error: "License expired or revoked." }, 403, origin, env);
-        }
-
-        const reportedCpu = cleanDeviceText(body.cpu, 120);
-        const reportedWindows = cleanDeviceText(body.windows || body.os, 120);
-
-        if (license.trial === true) {
-          const devices = Array.isArray(license.deviceIds)
-            ? license.deviceIds
-            : (license.deviceId ? [license.deviceId] : []);
-          const limit = Math.min(1000, Math.max(1,
-            Number.isInteger(license.deviceLimit) ? license.deviceLimit : 1));
-          if (!devices.includes(deviceId)) {
-            if (devices.length >= limit) {
-              return json({ valid: false,
-                error: `This trial key has reached its ${limit}-device limit.`
-              }, 403, origin, env);
-            }
-            devices.push(deviceId);
-            license.deviceIds = devices;
-            license.deviceBoundAt = license.deviceBoundAt || new Date().toISOString();
-          }
-        } else {
-          if (!license.deviceId) {
-            license.deviceId = deviceId;
-            license.deviceBoundAt = new Date().toISOString();
-          } else if (license.deviceId !== deviceId) {
-            return json({ valid: false,
-              error: "This license is already activated on another device."
-            }, 403, origin, env);
-          }
-        }
-
-        if (reportedCpu) license.cpu = reportedCpu;
-        if (reportedWindows) license.windows = reportedWindows;
-        const now = new Date().toISOString();
-        license.lastSeen = now;
-        // Validation counts as the initial presence signal; the client must
-        // continue sending /api/heartbeat to remain online.
-        license.lastHeartbeat = now;
-        await env.LICENSE_DB.put(storageKey, JSON.stringify(license));
-
-        return json({
-          valid: true,
-          owner: license.owner,
-          expiresAt: license.expiresAt,
-          deviceBound: true,
-          boundDeviceCount: getBoundDevices(license).length,
-          deviceLimit: license.trial === true
-            ? (Number.isInteger(license.deviceLimit) ? license.deviceLimit : 1) : 1
-        }, 200, origin, env);
-      }
-
-      /* PUBLIC HEARTBEAT: only a currently bound device can update presence */
-      if (request.method === "POST" && path === "/api/heartbeat") {
-        const body = await request.json();
-        const key = String(body.key || "").trim();
-        const deviceId = body.deviceId;
-
-        if (!key || key.length > 100 || !validDeviceId(deviceId)) {
-          return json({ success: false, error: "Invalid license credentials." }, 400, origin, env);
-        }
-
-        const hash = await hashKey(key);
-        const id = await env.LICENSE_DB.get("hash:" + hash);
-        if (!id) return json({ success: false, error: "Invalid license key." }, 403, origin, env);
-
-        const storageKey = "license:" + id;
-        const license = await env.LICENSE_DB.get(storageKey, "json");
-        if (!validLicense(license)) {
-          return json({ success: false, error: "License expired or revoked." }, 403, origin, env);
-        }
-
-        const authorized = getBoundDevices(license).includes(deviceId);
-        if (!authorized) {
-          return json({ success: false, error: "Device is not bound to this license." }, 403, origin, env);
-        }
-
-        const now = new Date().toISOString();
-        license.lastHeartbeat = now;
-        await env.LICENSE_DB.put(storageKey, JSON.stringify(license));
-
-        return json({ success: true, online: true, lastHeartbeat: now }, 200, origin, env);
-      }
-
-      /* ALL REMAINING ROUTES REQUIRE ADMIN AUTH */
-      if (!await authenticate(request, env)) {
-        return json({ error: "Unauthorized." }, 401, origin, env);
-      }
-
-      /* DELETE REVOKED OR EXPIRED LICENSE */
-      if (request.method === "DELETE" && /^\/api\/licenses\/[a-f0-9-]+$/i.test(path)) {
-        const id = path.split("/").pop();
-        const storageKey = "license:" + id;
-        const record = await env.LICENSE_DB.get(storageKey, "json");
-        if (!record) return json({ error: "License not found." }, 404, origin, env);
-
-        const expired = !record.lifetime && (!record.expiresAt || Date.now() >= Date.parse(record.expiresAt));
-        if (!record.revoked && !expired) {
-          return json({ error: "Only revoked or expired licenses can be deleted." }, 409, origin, env);
-        }
-        await deleteHashMappings(env, id);
-        await env.LICENSE_DB.delete(storageKey);
-        return json({ success: true, message: "License permanently deleted." }, 200, origin, env);
-      }
-
-      /* LIST LICENSES */
-      if (request.method === "GET" && path === "/api/licenses") {
-        return json({ licenses: await readLicenses(env) }, 200, origin, env);
-      }
-
-      /* GENERATE LICENSE */
-      if (request.method === "POST" && path === "/api/licenses") {
-        const body = await request.json();
-        const owner = String(body.owner || "").trim();
-        const trial = body.trial === true;
-        const lifetime = !trial && body.lifetime === true;
-        const days = Number(body.days);
-        const requestedDeviceLimit = body.deviceLimit === undefined ? 1 : Number(body.deviceLimit);
-        const deviceLimit = trial ? requestedDeviceLimit : 1;
-
-        if ((!trial && !owner) || owner.length > 60) {
-          return json({ error: "Invalid license owner." }, 400, origin, env);
-        }
-        if (trial && (!Number.isInteger(days) || days < 1 || days > 3)) {
-          return json({ error: "Trial validity must be 1, 2, or 3 days." }, 400, origin, env);
-        }
-        if (trial && (!Number.isInteger(deviceLimit) || deviceLimit < 1 || deviceLimit > 1000)) {
-          return json({ error: "Trial device limit must be between 1 and 1000." }, 400, origin, env);
-        }
-        if (!trial && !lifetime && (!Number.isInteger(days) || days < 1 || days > 3650)) {
-          return json({ error: "Validity must be 1–3650 days, or choose lifetime." }, 400, origin, env);
-        }
-
-        const key = generateKey(trial);
-        const hash = await hashKey(key);
-        const encryptedKey = await encryptLicenseKey(key, env.SESSION_SECRET);
-        const id = crypto.randomUUID();
-        const now = new Date();
-        const expires = lifetime ? null : new Date(now.getTime() + days * 86400000);
-        const record = {
-          id, owner: trial ? "" : owner, trial, lifetime,
-          createdAt: now.toISOString(),
-          expiresAt: expires ? expires.toISOString() : null,
-          revoked: false,
-          deviceId: null,
-          deviceIds: trial ? [] : undefined,
-          deviceLimit: trial ? deviceLimit : 1,
-          deviceBoundAt: null,
-          cpu: null,
-          windows: null,
-          lastSeen: null,
-          lastHeartbeat: null,
-          ...encryptedKey
-        };
-
-        await env.LICENSE_DB.put("license:" + id, JSON.stringify(record));
-        await env.LICENSE_DB.put("hash:" + hash, id);
-        return json({
-          success: true,
-          key,
-          license: { ...record, status: "active", deviceBound: false, online: false }
-        }, 201, origin, env);
-      }
-
-      /* REVOKE AND UNBIND */
-      const match = path.match(/^\/api\/licenses\/([a-f0-9-]+)\/(revoke|unbind)$/i);
-      if (match && request.method === "POST") {
-        const id = match[1];
-        const action = match[2];
-        const storageKey = "license:" + id;
-        const record = await env.LICENSE_DB.get(storageKey, "json");
-        if (!record) return json({ error: "License not found." }, 404, origin, env);
-
-        if (action === "revoke") {
-          if (record.revoked) {
-            return json({ error: "License already revoked." }, 409, origin, env);
-          }
-          record.revoked = true;
-          record.revokedAt = new Date().toISOString();
-        } else if (action === "unbind") {
-          if (record.revoked) {
-            return json({ error: "Cannot unbind a revoked license." }, 409, origin, env);
-          }
-          record.deviceId = null;
-          if (record.trial === true) record.deviceIds = [];
-          record.deviceBoundAt = null;
-          record.deviceUnboundAt = new Date().toISOString();
-        }
-
-        await env.LICENSE_DB.put(storageKey, JSON.stringify(record));
-        return json({ success: true, action }, 200, origin, env);
-      }
-
-      return json({ error: "Endpoint not found." }, 404, origin, env);
-    } catch (error) {
-      console.error("NEXORA API error:", error.message);
-      return json({ error: "Internal server error." }, 500, origin, env);
+      const result = await api("/api/licenses", "POST", payload);
+      lastGeneratedKey = result.key || "";
+      document.getElementById("generatedKeyText").textContent = lastGeneratedKey;
+      document.getElementById("generatedKey").classList.remove("hidden");
+      status(
+        "createStatus",
+        "LICENSE GENERATED\nValidity: " +
+          (lifetime ? "LIFETIME / UNLIMITED" : "Expires: " + new Date(result.license.expiresAt).toLocaleString()) +
+          "\nSave the key securely; it is shown here and in the admin database."
+      );
+    } catch (apiErr) {
+      if (apiErr.status === 401) throw apiErr;
+      const rec = queueFallbackRecord(payload);
+      lastGeneratedKey = rec.licenseKey;
+      document.getElementById("generatedKeyText").textContent = lastGeneratedKey;
+      document.getElementById("generatedKey").classList.remove("hidden");
+      status(
+        "createStatus",
+        "SERVER ERROR FALLBACK (" +
+          (apiErr.message || "Unavailable") +
+          ")\nKey generated locally and queued in PENDING SYNC.\nClick SYNC PENDING KEYS once the server recovers."
+      );
     }
+    document.getElementById("owner").value = "";
+    document.getElementById("days").value = "";
+    await loadLicenses(true);
+  } catch (error) {
+    status("createStatus", error.message);
   }
-};
+}
+
+async function createTrialLicense() {
+  try {
+    const days = Number(document.getElementById("trialDays").value);
+    const deviceLimit = Number(document.getElementById("trialDeviceLimit").value);
+    if (!Number.isInteger(days) || days < 1 || days > 3) {
+      throw new Error("Trial duration must be 1, 2, or 3 days.");
+    }
+    if (!Number.isInteger(deviceLimit) || deviceLimit < 1 || deviceLimit > 1000) {
+      throw new Error("Device limit must be a whole number from 1 to 1,000.");
+    }
+    const payload = { days, trial: true, lifetime: false, deviceLimit };
+    try {
+      const result = await api("/api/licenses", "POST", payload);
+      lastTrialKey = result.key || "";
+      document.getElementById("trialGeneratedKeyText").textContent = lastTrialKey;
+      document.getElementById("trialGeneratedKey").classList.remove("hidden");
+      status(
+        "trialCreateStatus",
+        "TRIAL KEY GENERATED\nFormat: NX-TRIAL-…\nDuration: " +
+          days +
+          " day(s)\nDevice limit: " +
+          deviceLimit +
+          "\nExpires: " +
+          new Date(result.license.expiresAt).toLocaleString() +
+          "\nSave and share the key securely."
+      );
+    } catch (apiErr) {
+      if (apiErr.status === 401) throw apiErr;
+      const rec = queueFallbackRecord(payload);
+      lastTrialKey = rec.licenseKey;
+      document.getElementById("trialGeneratedKeyText").textContent = lastTrialKey;
+      document.getElementById("trialGeneratedKey").classList.remove("hidden");
+      status(
+        "trialCreateStatus",
+        "SERVER ERROR FALLBACK (" +
+          (apiErr.message || "Unavailable") +
+          ")\nTrial key generated locally and queued in PENDING SYNC.\nClick SYNC PENDING KEYS once the server recovers."
+      );
+    }
+    document.getElementById("trialDeviceLimit").value = "1";
+    await loadLicenses(true);
+  } catch (error) {
+    status("trialCreateStatus", error.message);
+  }
+}
+
+async function syncPendingKeys() {
+  if (syncingPending) return;
+  const queue = loadPendingQueue();
+  if (!queue.length) {
+    status("licenseStatus", "No pending fallback keys to sync.");
+    return;
+  }
+  syncingPending = true;
+  status("licenseStatus", "Syncing " + queue.length + " pending key(s)...");
+  const remaining = [];
+  let synced = 0;
+  try {
+    for (const item of queue) {
+      try {
+        await api("/api/licenses", "POST", {
+          owner: item.trial ? "Trial Operator" : item.owner || "Operator",
+          trial: Boolean(item.trial),
+          lifetime: Boolean(item.lifetime),
+          days: Number(item.days || 1),
+          deviceLimit: item.trial ? Number(item.deviceLimit || 1) : 1
+        });
+        synced++;
+      } catch {
+        remaining.push(item);
+      }
+    }
+    savePendingQueue(remaining);
+    status("licenseStatus", "Synced " + synced + " key(s). " + remaining.length + " remaining in pending queue.");
+    await loadLicenses(true);
+  } finally {
+    syncingPending = false;
+  }
+}
+
+function discardPendingKey(pendingId) {
+  const next = loadPendingQueue().filter(item => item.id !== pendingId);
+  savePendingQueue(next);
+  status("licenseStatus", "Removed pending local key.");
+  loadLicenses(true);
+}
+
+function makeCell(text, className = "") {
+  const cell = document.createElement("td");
+  if (className) cell.className = className;
+  cell.textContent = text;
+  return cell;
+}
+
+function makeBadge(text, className = "") {
+  const badge = document.createElement("span");
+  badge.className = "badge" + (className ? " " + className : "");
+  badge.textContent = text;
+  return badge;
+}
+
+async function loadLicenses(silent = false) {
+  if (loadingLicenses) return;
+  loadingLicenses = true;
+  const pending = loadPendingQueue();
+  try {
+    const result = await api("/api/licenses");
+    const serverLicenses = result.licenses || [];
+    const combined = [...pending.map(p => ({ ...p, status: "pending_sync" })), ...serverLicenses];
+    const rows = document.getElementById("licenseRows");
+    rows.replaceChildren();
+    let active = 0,
+      bound = 0,
+      online = 0;
+
+    for (const license of combined) {
+      const isPending = license.pendingSync === true || license.status === "pending_sync";
+      if (license.status === "active") active++;
+      if (license.deviceBound) bound++;
+      if (license.online === true && license.status === "active") online++;
+
+      const tr = document.createElement("tr");
+      tr.appendChild(makeCell(license.trial ? "TRIAL (" + (license.owner || "Giveaway") + ")" : license.owner || "—"));
+
+      const type = document.createElement("td");
+      type.appendChild(makeBadge(license.trial ? "TRIAL" : "STANDARD", "unbound"));
+      tr.appendChild(type);
+
+      const keyCell = document.createElement("td");
+      const keyWrap = document.createElement("div");
+      keyWrap.className = "keycell";
+      const keyText = document.createElement("span");
+      keyText.className = "keytext";
+      keyText.textContent = license.licenseKey || "Unavailable (legacy key)";
+      keyWrap.appendChild(keyText);
+      if (license.licenseKey) {
+        const copy = document.createElement("button");
+        copy.className = "secondary copykey";
+        copy.textContent = "COPY";
+        copy.onclick = () => copyText(license.licenseKey, copy);
+        keyWrap.appendChild(copy);
+      }
+      keyCell.appendChild(keyWrap);
+      tr.appendChild(keyCell);
+
+      const state = document.createElement("td");
+      let stateClass = "";
+      if (isPending) stateClass = "pending";
+      else if (license.status === "revoked") stateClass = "revoked";
+      else if (license.status === "expired") stateClass = "expired";
+      state.appendChild(makeBadge(isPending ? "PENDING SYNC" : (license.status || "unknown").toUpperCase(), stateClass));
+      tr.appendChild(state);
+
+      const onlineCell = document.createElement("td");
+      const isOnline = license.online === true && license.status === "active";
+      onlineCell.appendChild(makeBadge(isOnline ? "ONLINE" : "OFFLINE", isOnline ? "" : "offline"));
+      tr.appendChild(onlineCell);
+
+      tr.appendChild(
+        makeCell(
+          license.lifetime ? "LIFETIME / UNLIMITED" : license.expiresAt ? new Date(license.expiresAt).toLocaleDateString() : "—"
+        )
+      );
+
+      const device = document.createElement("td");
+      const boundCount = Number.isInteger(license.boundDeviceCount) ? license.boundDeviceCount : license.deviceBound ? 1 : 0;
+      const deviceLimit = license.trial ? (Number.isInteger(license.deviceLimit) ? license.deviceLimit : 1) : 1;
+      device.appendChild(makeBadge(boundCount + " / " + deviceLimit + " BOUND", "unbound"));
+      tr.appendChild(device);
+
+      const info = document.createElement("td");
+      info.className = "deviceinfo";
+      const cpu = document.createElement("div");
+      cpu.textContent = "CPU: " + (license.cpu || (isPending ? "Queued locally" : "Not reported"));
+      const os = document.createElement("div");
+      os.textContent = "Windows: " + (license.windows || (isPending ? "Waiting for server sync" : "Not reported"));
+      const seen = document.createElement("div");
+      seen.className = "subtle";
+      seen.textContent = "Last validation: " + (license.lastSeen ? new Date(license.lastSeen).toLocaleString() : "—");
+      const heartbeat = document.createElement("div");
+      heartbeat.className = "subtle";
+      heartbeat.textContent = "Last heartbeat: " + (license.lastHeartbeat ? new Date(license.lastHeartbeat).toLocaleString() : "—");
+      info.append(cpu, os, seen, heartbeat);
+      tr.appendChild(info);
+
+      const action = document.createElement("td");
+      if (isPending) {
+        const syncBtn = document.createElement("button");
+        syncBtn.textContent = "Sync Now";
+        syncBtn.onclick = () => syncPendingKeys();
+        action.appendChild(syncBtn);
+        const delPending = document.createElement("button");
+        delPending.className = "danger";
+        delPending.textContent = "Remove";
+        delPending.onclick = () => discardPendingKey(license.id);
+        action.appendChild(delPending);
+      } else if (license.status === "active") {
+        const revoke = document.createElement("button");
+        revoke.className = "danger";
+        revoke.textContent = "Revoke";
+        revoke.onclick = () => revokeLicense(license.id);
+        action.appendChild(revoke);
+        if (license.deviceBound) {
+          const reset = document.createElement("button");
+          reset.className = "secondary";
+          reset.textContent = "Reset Device";
+          reset.onclick = () => unbindDevice(license.id);
+          action.appendChild(reset);
+        }
+      } else if (license.status === "revoked" || license.status === "expired") {
+        const remove = document.createElement("button");
+        remove.className = "danger";
+        remove.textContent = "Delete";
+        remove.onclick = () => deleteLicense(license.id);
+        action.appendChild(remove);
+      } else {
+        action.textContent = "—";
+      }
+      tr.appendChild(action);
+      rows.appendChild(tr);
+    }
+
+    if (!combined.length) {
+      const tr = document.createElement("tr");
+      const td = makeCell("No licenses found.");
+      td.colSpan = 9;
+      tr.appendChild(td);
+      rows.appendChild(tr);
+    }
+    document.getElementById("totalCount").textContent = combined.length;
+    document.getElementById("activeCount").textContent = active;
+    document.getElementById("pendingCount").textContent = pending.length;
+    document.getElementById("onlineCount").textContent = online;
+    document.getElementById("deviceCount").textContent = bound;
+    status(
+      "licenseStatus",
+      serverLicenses.length + " server license(s) + " + pending.length + " pending key(s). Last refreshed: " + new Date().toLocaleTimeString()
+    );
+  } catch (error) {
+    const rows = document.getElementById("licenseRows");
+    rows.replaceChildren();
+    for (const p of pending) {
+      const tr = document.createElement("tr");
+      tr.appendChild(makeCell(p.trial ? "TRIAL (" + (p.owner || "Giveaway") + ")" : p.owner || "—"));
+      const type = document.createElement("td");
+      type.appendChild(makeBadge(p.trial ? "TRIAL" : "STANDARD", "unbound"));
+      tr.appendChild(type);
+      const keyCell = document.createElement("td");
+      const keyWrap = document.createElement("div");
+      keyWrap.className = "keycell";
+      const keyText = document.createElement("span");
+      keyText.className = "keytext";
+      keyText.textContent = p.licenseKey;
+      const copy = document.createElement("button");
+      copy.className = "secondary copykey";
+      copy.textContent = "COPY";
+      copy.onclick = () => copyText(p.licenseKey, copy);
+      keyWrap.append(keyText, copy);
+      keyCell.appendChild(keyWrap);
+      tr.appendChild(keyCell);
+      const state = document.createElement("td");
+      state.appendChild(makeBadge("PENDING SYNC", "pending"));
+      tr.appendChild(state);
+      tr.appendChild(makeCell("OFFLINE", "offline"));
+      tr.appendChild(
+        makeCell(p.lifetime ? "LIFETIME / UNLIMITED" : p.expiresAt ? new Date(p.expiresAt).toLocaleDateString() : "—")
+      );
+      tr.appendChild(makeCell("0 / " + (p.trial ? p.deviceLimit || 1 : 1) + " BOUND", "unbound"));
+      tr.appendChild(makeCell("Server unavailable — queued locally", "deviceinfo"));
+      const action = document.createElement("td");
+      const delPending = document.createElement("button");
+      delPending.className = "danger";
+      delPending.textContent = "Remove";
+      delPending.onclick = () => discardPendingKey(p.id);
+      action.appendChild(delPending);
+      tr.appendChild(action);
+      rows.appendChild(tr);
+    }
+    if (!pending.length) {
+      const tr = document.createElement("tr");
+      const td = makeCell("Server error/offline (" + error.message + ") — no pending keys.");
+      td.colSpan = 9;
+      tr.appendChild(td);
+      rows.appendChild(tr);
+    }
+    document.getElementById("totalCount").textContent = pending.length;
+    document.getElementById("activeCount").textContent = "0";
+    document.getElementById("pendingCount").textContent = pending.length;
+    document.getElementById("onlineCount").textContent = "0";
+    document.getElementById("deviceCount").textContent = "0";
+    if (!silent) {
+      status("licenseStatus", "Server error/offline (" + error.message + "). You can still generate keys into PENDING SYNC.");
+    }
+    if (error.message === "Unauthorized.") {
+      showLogin();
+      status("loginStatus", "Session expired. Please authenticate again.");
+    }
+  } finally {
+    loadingLicenses = false;
+  }
+}
+
+async function revokeLicense(id) {
+  if (!confirm("Permanently revoke this license?")) return;
+  try {
+    await api("/api/licenses/" + encodeURIComponent(id) + "/revoke", "POST");
+    status("licenseStatus", "License revoked.");
+    await loadLicenses();
+  } catch (error) {
+    status("licenseStatus", error.message);
+  }
+}
+
+async function unbindDevice(id) {
+  if (!confirm("Remove this license's registered device(s)?\nThe next successful activation will bind a device again.")) return;
+  try {
+    await api("/api/licenses/" + encodeURIComponent(id) + "/unbind", "POST");
+    status("licenseStatus", "Device binding reset.");
+    await loadLicenses();
+  } catch (error) {
+    status("licenseStatus", error.message);
+  }
+}
+
+async function deleteLicense(id) {
+  if (!confirm("PERMANENTLY DELETE THIS EXPIRED OR REVOKED LICENSE?\n\nThis action cannot be undone.")) return;
+  try {
+    await api("/api/licenses/" + encodeURIComponent(id), "DELETE");
+    status("licenseStatus", "License permanently deleted.");
+    await loadLicenses();
+  } catch (error) {
+    status("licenseStatus", error.message);
+  }
+}
+
+async function logout() {
+  try {
+    await api("/api/logout", "POST");
+  } catch (error) {
+    console.error(error);
+  } finally {
+    token = null;
+    sessionStorage.removeItem("nexora_session");
+    showLogin();
+    status("loginStatus", "Logged out successfully.");
+  }
+}
+
+if (token) verifySesion();

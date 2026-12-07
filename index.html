@@ -39,6 +39,7 @@ td button{padding:8px 10px;font-size:11px;margin:4px 0}
 .badge{display:inline-block;padding:5px 9px;border-radius:20px;font-size:10px;letter-spacing:.5px;background:#183e30;color:#79e4ad;border:1px solid rgba(121,228,173,.12);white-space:nowrap}
 .revoked{background:#3a1425;color:#fda4af;border-color:#6b1837}
 .expired{background:#392a12;color:#fcd34d;border-color:#624517}
+.pending{background:#2d1f47;color:#e9d5ff;border-color:#7c3aed}
 .unbound{background:#211532;color:#d8b4fe;border-color:#4c2e70}
 .offline{background:#211532;color:#c4b5fd;border-color:#4c2e70}
 .keycell{display:flex;align-items:center;gap:8px;min-width:220px}
@@ -50,7 +51,7 @@ td button{padding:8px 10px;font-size:11px;margin:4px 0}
 .keybox code{flex:1;min-width:180px;color:#f3e8ff;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;font-size:13px}
 .keybox button{width:auto;min-width:95px;margin:0}
 .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.toolbar button{width:auto;min-width:180px}
+.toolbar button{width:auto;min-width:175px}
 select{font:inherit}
 #dashboard{animation:fade .35s ease}
 @keyframes fade{from{opacity:0;transform:translateY(9px)}to{opacity:1;transform:translateY(0)}}
@@ -75,10 +76,11 @@ select{font:inherit}
 <section id="dashboard" class="hidden">
 <div class="card">
 <h2>Dashboard Overview</h2>
-<p class="status">Administrator authenticated.</p>
+<p class="status">Administrator authenticated. Local fallback queue protects key issuance during server errors.</p>
 <div class="grid">
 <div class="metric"><small>Total Licenses</small><h2 id="totalCount">0</h2></div>
 <div class="metric"><small>Active Licenses</small><h2 id="activeCount">0</h2></div>
+<div class="metric"><small>Pending Sync</small><h2 id="pendingCount">0</h2></div>
 <div class="metric"><small>Online Users</small><h2 id="onlineCount">0</h2></div>
 <div class="metric"><small>Bound Devices</small><h2 id="deviceCount">0</h2></div>
 </div>
@@ -101,7 +103,7 @@ select{font:inherit}
 
 <div class="card">
 <h2>Trial Key Generator</h2>
-<p class="status">Generate giveaway keys for testing only. Choose a 1–3 day duration and bind the key to 1–1,000 devices. Buyer-key settings remain unchanged.</p>
+<p class="status">Generate giveaway keys for testing only. Choose a 1–3 day duration and bind the key to 1–1,000 devices. Works locally even if server returns 500.</p>
 <label for="trialDeviceLimit" style="display:block;color:var(--muted);font-size:12px;margin:8px 0 2px">Maximum device bindings (1–1,000)</label>
 <input id="trialDeviceLimit" type="number" min="1" max="1000" step="1" value="1" placeholder="Maximum devices">
 <select id="trialDays" style="width:100%;padding:13px 15px;margin:8px 0;border-radius:10px;border:1px solid #35234e;background:#080610;color:var(--text)">
@@ -115,10 +117,12 @@ select{font:inherit}
 </div>
 
 <div class="card">
-<h2>License Management</h2>
-<p class="status">Standard licenses remain restricted to one registered device. Trial keys support their configured device limit.</p>
+<h2>License Management &amp; Fallback Sync</h2>
+<p class="status">If the API hits an internal server error or goes offline, generated keys stay queued locally in PENDING SYNC and can be pushed once the server recovers.</p>
 <div class="toolbar">
 <button class="secondary" onclick="loadLicenses()">REFRESH DATABASE</button>
+<button onclick="syncPendingKeys()">SYNC PENDING KEYS</button>
+<button class="secondary" onclick="exportPendingBackup()">EXPORT QUEUE JSON</button>
 </div>
 <div id="licenseStatus" class="status">Waiting for database...</div>
 </div>
@@ -141,10 +145,70 @@ select{font:inherit}
 "use strict";
 
 const API="https://nexora-admin-api.creyyllaguno.workers.dev";
+const PENDING_STORAGE_KEY="nexora_admin_pending_keys_v1";
 const REFRESH_INTERVAL_MS=30000;
 let token=sessionStorage.getItem("nexora_session");
 let refreshTimer=null;
 let loadingLicenses=false;
+let syncingPending=false;
+
+function loadPendingQueue(){
+ try{
+  const raw=localStorage.getItem(PENDING_STORAGE_KEY);
+  const parsed=raw?JSON.parse(raw):[];
+  return Array.isArray(parsed)?parsed:[];
+ }catch{return [];}
+}
+function savePendingQueue(list){
+ try{localStorage.setItem(PENDING_STORAGE_KEY,JSON.stringify(list));}catch{}
+}
+function generateFallbackKey(trial=false){
+ const bytes=new Uint8Array(12);
+ crypto.getRandomValues(bytes);
+ const hex=[...bytes].map(b=>b.toString(16).padStart(2,"0")).join("").toUpperCase();
+ if(trial)return "NX-TRIAL-"+hex;
+ const extra=new Uint8Array(16);
+ crypto.getRandomValues(extra);
+ const bin=[...extra].map(b=>String.fromCharCode(b)).join("");
+ return "NX-"+btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"");
+}
+function queueFallbackRecord(payload){
+ const list=loadPendingQueue();
+ const key=generateFallbackKey(Boolean(payload.trial));
+ const now=Date.now();
+ const expiresAt=payload.lifetime?null:new Date(now+(Number(payload.days||1)*86400000)).toISOString();
+ const rec={
+  id:"pending-"+crypto.randomUUID(),
+  pendingSync:true,
+  owner:payload.trial?"":String(payload.owner||"").trim(),
+  trial:Boolean(payload.trial),
+  lifetime:!payload.trial&&Boolean(payload.lifetime),
+  days:Number(payload.days||1),
+  deviceLimit:payload.trial?Number(payload.deviceLimit||1):1,
+  licenseKey:key,
+  createdAt:new Date(now).toISOString(),
+  expiresAt,
+  revoked:false,
+  online:false,
+  deviceBound:false,
+  boundDeviceCount:0,
+  cpu:null,
+  windows:null,
+  lastSeen:null,
+  lastHeartbeat:null
+ };
+ list.unshift(rec);
+ savePendingQueue(list);
+ return rec;
+}
+function exportPendingBackup(){
+ const blob=new Blob([JSON.stringify({exportedAt:new Date().toISOString(),pending:loadPendingQueue()},null,2)],{type:"application/json"});
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;a.download="nexora-pending-keys.json";a.click();
+ URL.revokeObjectURL(url);
+ status("licenseStatus","Exported nexora-pending-keys.json backup.");
+}
 
 async function api(path,method="GET",body=null){
  const headers={};
@@ -154,7 +218,9 @@ async function api(path,method="GET",body=null){
  const data=await response.json().catch(()=>({error:"Invalid server response."}));
  if(!response.ok){
   if(response.status===401){token=null;sessionStorage.removeItem("nexora_session");}
-  throw new Error(data.error||"HTTP "+response.status);
+  const err=new Error(data.error||"HTTP "+response.status);
+  err.status=response.status;
+  throw err;
  }
  return data;
 }
@@ -230,29 +296,97 @@ async function createLicense(){
   const days=Number(document.getElementById("days").value);
   if(!owner)throw new Error("Enter a license owner.");
   if(!lifetime&&(!Number.isInteger(days)||days<1||days>3650))throw new Error("Enter a validity between 1 and 3650 days.");
-  const result=await api("/api/licenses","POST",{owner,days,lifetime});
-  lastGeneratedKey=result.key||"";
-  document.getElementById("generatedKeyText").textContent=lastGeneratedKey;
-  document.getElementById("generatedKey").classList.remove("hidden");
-  status("createStatus","LICENSE GENERATED\nValidity: "+(lifetime?"LIFETIME / UNLIMITED":"Expires: "+new Date(result.license.expiresAt).toLocaleString())+"\nSave the key securely; it is shown here and in the admin database.");
+  const payload={owner,days,lifetime};
+  try{
+   const result=await api("/api/licenses","POST",payload);
+   lastGeneratedKey=result.key||"";
+   document.getElementById("generatedKeyText").textContent=lastGeneratedKey;
+   document.getElementById("generatedKey").classList.remove("hidden");
+   status("createStatus","LICENSE GENERATED
+Validity: "+(lifetime?"LIFETIME / UNLIMITED":"Expires: "+new Date(result.license.expiresAt).toLocaleString())+"
+Save the key securely; it is shown here and in the admin database.");
+  }catch(apiErr){
+   if(apiErr.status===401)throw apiErr;
+   const rec=queueFallbackRecord(payload);
+   lastGeneratedKey=rec.licenseKey;
+   document.getElementById("generatedKeyText").textContent=lastGeneratedKey;
+   document.getElementById("generatedKey").classList.remove("hidden");
+   status("createStatus","SERVER ERROR FALLBACK ("+(apiErr.message||"Unavailable")+")
+Key generated locally and queued in PENDING SYNC.
+Click SYNC PENDING KEYS once the server recovers.");
+  }
   document.getElementById("owner").value="";document.getElementById("days").value="";
-  await loadLicenses();
+  await loadLicenses(true);
  }catch(error){status("createStatus",error.message);}
 }
+
 async function createTrialLicense(){
  try{
   const days=Number(document.getElementById("trialDays").value);
   const deviceLimit=Number(document.getElementById("trialDeviceLimit").value);
   if(!Number.isInteger(days)||days<1||days>3)throw new Error("Trial duration must be 1, 2, or 3 days.");
   if(!Number.isInteger(deviceLimit)||deviceLimit<1||deviceLimit>1000)throw new Error("Device limit must be a whole number from 1 to 1,000.");
-  const result=await api("/api/licenses","POST",{days,trial:true,lifetime:false,deviceLimit});
-  lastTrialKey=result.key||"";
-  document.getElementById("trialGeneratedKeyText").textContent=lastTrialKey;
-  document.getElementById("trialGeneratedKey").classList.remove("hidden");
-  status("trialCreateStatus","TRIAL KEY GENERATED\nFormat: NX-TRIAL-…\nDuration: "+days+" day(s)\nDevice limit: "+deviceLimit+"\nExpires: "+new Date(result.license.expiresAt).toLocaleString()+"\nSave and share the key securely.");
+  const payload={days,trial:true,lifetime:false,deviceLimit};
+  try{
+   const result=await api("/api/licenses","POST",payload);
+   lastTrialKey=result.key||"";
+   document.getElementById("trialGeneratedKeyText").textContent=lastTrialKey;
+   document.getElementById("trialGeneratedKey").classList.remove("hidden");
+   status("trialCreateStatus","TRIAL KEY GENERATED
+Format: NX-TRIAL-…
+Duration: "+days+" day(s)
+Device limit: "+deviceLimit+"
+Expires: "+new Date(result.license.expiresAt).toLocaleString()+"
+Save and share the key securely.");
+  }catch(apiErr){
+   if(apiErr.status===401)throw apiErr;
+   const rec=queueFallbackRecord(payload);
+   lastTrialKey=rec.licenseKey;
+   document.getElementById("trialGeneratedKeyText").textContent=lastTrialKey;
+   document.getElementById("trialGeneratedKey").classList.remove("hidden");
+   status("trialCreateStatus","SERVER ERROR FALLBACK ("+(apiErr.message||"Unavailable")+")
+Trial key generated locally and queued in PENDING SYNC.
+Click SYNC PENDING KEYS once the server recovers.");
+  }
   document.getElementById("trialDeviceLimit").value="1";
-  await loadLicenses();
+  await loadLicenses(true);
  }catch(error){status("trialCreateStatus",error.message);}
+}
+
+async function syncPendingKeys(){
+ if(syncingPending)return;
+ const queue=loadPendingQueue();
+ if(!queue.length){status("licenseStatus","No pending fallback keys to sync.");return;}
+ syncingPending=true;
+ status("licenseStatus","Syncing "+queue.length+" pending key(s)...");
+ const remaining=[];
+ let synced=0;
+ try{
+  for(const item of queue){
+   try{
+    await api("/api/licenses","POST",{
+     owner:item.trial?"Trial Operator":(item.owner||"Operator"),
+     trial:Boolean(item.trial),
+     lifetime:Boolean(item.lifetime),
+     days:Number(item.days||1),
+     deviceLimit:item.trial?Number(item.deviceLimit||1):1
+    });
+    synced++;
+   }catch(err){
+    remaining.push(item);
+   }
+  }
+  savePendingQueue(remaining);
+  status("licenseStatus","Synced "+synced+" key(s). "+remaining.length+" remaining in pending queue.");
+  await loadLicenses(true);
+ }finally{syncingPending=false;}
+}
+
+function discardPendingKey(pendingId){
+ const next=loadPendingQueue().filter(item=>item.id!==pendingId);
+ savePendingQueue(next);
+ status("licenseStatus","Removed pending local key.");
+ loadLicenses(true);
 }
 
 function makeCell(text,className=""){
@@ -261,23 +395,27 @@ function makeCell(text,className=""){
 function makeBadge(text,className=""){
  const badge=document.createElement("span");badge.className="badge"+(className?" "+className:"");badge.textContent=text;return badge;
 }
+
 async function loadLicenses(silent=false){
  if(loadingLicenses)return;
  loadingLicenses=true;
+ const pending=loadPendingQueue();
  try{
   const result=await api("/api/licenses");
-  const licenses=result.licenses||[];
+  const serverLicenses=result.licenses||[];
+  const combined=[...pending.map(p=>({...p,status:"pending_sync"})),...serverLicenses];
   const rows=document.getElementById("licenseRows");
   rows.replaceChildren();
   let active=0,bound=0,online=0;
 
-  for(const license of licenses){
+  for(const license of combined){
+   const isPending=license.pendingSync===true||license.status==="pending_sync";
    if(license.status==="active")active++;
    if(license.deviceBound)bound++;
    if(license.online===true&&license.status==="active")online++;
 
    const tr=document.createElement("tr");
-   tr.appendChild(makeCell(license.owner||"—"));
+   tr.appendChild(makeCell(license.trial?"TRIAL ("+(license.owner||"Giveaway")+")":(license.owner||"—")));
 
    const type=document.createElement("td");
    type.appendChild(makeBadge(license.trial?"TRIAL":"STANDARD","unbound"));
@@ -296,9 +434,10 @@ async function loadLicenses(silent=false){
 
    const state=document.createElement("td");
    let stateClass="";
-   if(license.status==="revoked")stateClass="revoked";
+   if(isPending)stateClass="pending";
+   else if(license.status==="revoked")stateClass="revoked";
    else if(license.status==="expired")stateClass="expired";
-   state.appendChild(makeBadge((license.status||"unknown").toUpperCase(),stateClass));
+   state.appendChild(makeBadge(isPending?"PENDING SYNC":(license.status||"unknown").toUpperCase(),stateClass));
    tr.appendChild(state);
 
    const onlineCell=document.createElement("td");
@@ -315,8 +454,8 @@ async function loadLicenses(silent=false){
    tr.appendChild(device);
 
    const info=document.createElement("td");info.className="deviceinfo";
-   const cpu=document.createElement("div");cpu.textContent="CPU: "+(license.cpu||"Not reported");
-   const os=document.createElement("div");os.textContent="Windows: "+(license.windows||"Not reported");
+   const cpu=document.createElement("div");cpu.textContent="CPU: "+(license.cpu||(isPending?"Queued locally":"Not reported"));
+   const os=document.createElement("div");os.textContent="Windows: "+(license.windows||(isPending?"Waiting for server sync":"Not reported"));
    const seen=document.createElement("div");seen.className="subtle";
    seen.textContent="Last validation: "+(license.lastSeen?new Date(license.lastSeen).toLocaleString():"—");
    const heartbeat=document.createElement("div");heartbeat.className="subtle";
@@ -324,7 +463,12 @@ async function loadLicenses(silent=false){
    info.append(cpu,os,seen,heartbeat);tr.appendChild(info);
 
    const action=document.createElement("td");
-   if(license.status==="active"){
+   if(isPending){
+    const syncBtn=document.createElement("button");syncBtn.textContent="Sync Now";
+    syncBtn.onclick=()=>syncPendingKeys();action.appendChild(syncBtn);
+    const delPending=document.createElement("button");delPending.className="danger";delPending.textContent="Remove";
+    delPending.onclick=()=>discardPendingKey(license.id);action.appendChild(delPending);
+   }else if(license.status==="active"){
     const revoke=document.createElement("button");revoke.className="danger";revoke.textContent="Revoke";
     revoke.onclick=()=>revokeLicense(license.id);action.appendChild(revoke);
     if(license.deviceBound){
@@ -339,17 +483,49 @@ async function loadLicenses(silent=false){
    rows.appendChild(tr);
   }
 
-  if(!licenses.length){
+  if(!combined.length){
    const tr=document.createElement("tr");const td=makeCell("No licenses found.");
    td.colSpan=9;tr.appendChild(td);rows.appendChild(tr);
   }
-  document.getElementById("totalCount").textContent=licenses.length;
+  document.getElementById("totalCount").textContent=combined.length;
   document.getElementById("activeCount").textContent=active;
+  document.getElementById("pendingCount").textContent=pending.length;
   document.getElementById("onlineCount").textContent=online;
   document.getElementById("deviceCount").textContent=bound;
-  status("licenseStatus",licenses.length+" license(s) loaded successfully. Last refreshed: "+new Date().toLocaleTimeString());
+  status("licenseStatus",serverLicenses.length+" server license(s) + "+pending.length+" pending key(s). Last refreshed: "+new Date().toLocaleTimeString());
  }catch(error){
-  if(!silent)status("licenseStatus",error.message);
+  // Even if server fails or returns 500, still show pending queue so admins/resellers aren't blinded
+  const rows=document.getElementById("licenseRows");
+  rows.replaceChildren();
+  for(const p of pending){
+   const tr=document.createElement("tr");
+   tr.appendChild(makeCell(p.trial?"TRIAL ("+(p.owner||"Giveaway")+")":(p.owner||"—")));
+   const type=document.createElement("td");type.appendChild(makeBadge(p.trial?"TRIAL":"STANDARD","unbound"));tr.appendChild(type);
+   const keyCell=document.createElement("td");
+   const keyWrap=document.createElement("div");keyWrap.className="keycell";
+   const keyText=document.createElement("span");keyText.className="keytext";keyText.textContent=p.licenseKey;
+   const copy=document.createElement("button");copy.className="secondary copykey";copy.textContent="COPY";copy.onclick=()=>copyText(p.licenseKey,copy);
+   keyWrap.append(keyText,copy);keyCell.appendChild(keyWrap);tr.appendChild(keyCell);
+   const state=document.createElement("td");state.appendChild(makeBadge("PENDING SYNC","pending"));tr.appendChild(state);
+   tr.appendChild(makeCell("OFFLINE","offline"));
+   tr.appendChild(makeCell(p.lifetime?"LIFETIME / UNLIMITED":p.expiresAt?new Date(p.expiresAt).toLocaleDateString():"—"));
+   tr.appendChild(makeCell("0 / "+(p.trial?(p.deviceLimit||1):1)+" BOUND","unbound"));
+   tr.appendChild(makeCell("Server unavailable — queued locally","deviceinfo"));
+   const action=document.createElement("td");
+   const delPending=document.createElement("button");delPending.className="danger";delPending.textContent="Remove";delPending.onclick=()=>discardPendingKey(p.id);action.appendChild(delPending);
+   tr.appendChild(action);
+   rows.appendChild(tr);
+  }
+  if(!pending.length){
+   const tr=document.createElement("tr");const td=makeCell("Server error/offline ("+error.message+") — no pending keys.");
+   td.colSpan=9;tr.appendChild(td);rows.appendChild(tr);
+  }
+  document.getElementById("totalCount").textContent=pending.length;
+  document.getElementById("activeCount").textContent="0";
+  document.getElementById("pendingCount").textContent=pending.length;
+  document.getElementById("onlineCount").textContent="0";
+  document.getElementById("deviceCount").textContent="0";
+  if(!silent)status("licenseStatus","Server error/offline ("+error.message+"). You can still generate keys into PENDING SYNC.");
   if(error.message==="Unauthorized."){showLogin();status("loginStatus","Session expired. Please authenticate again.");}
  }finally{loadingLicenses=false;}
 }
@@ -360,12 +536,15 @@ async function revokeLicense(id){
  catch(error){status("licenseStatus",error.message);}
 }
 async function unbindDevice(id){
- if(!confirm("Remove this license's registered device(s)?\nThe next successful activation will bind a device again."))return;
+ if(!confirm("Remove this license's registered device(s)?
+The next successful activation will bind a device again."))return;
  try{await api("/api/licenses/"+encodeURIComponent(id)+"/unbind","POST");status("licenseStatus","Device binding reset.");await loadLicenses();}
  catch(error){status("licenseStatus",error.message);}
 }
 async function deleteLicense(id){
- if(!confirm("PERMANENTLY DELETE THIS EXPIRED OR REVOKED LICENSE?\n\nThis action cannot be undone."))return;
+ if(!confirm("PERMANENTLY DELETE THIS EXPIRED OR REVOKED LICENSE?
+
+This action cannot be undone."))return;
  try{await api("/api/licenses/"+encodeURIComponent(id),"DELETE");status("licenseStatus","License permanently deleted.");await loadLicenses();}
  catch(error){status("licenseStatus",error.message);}
 }

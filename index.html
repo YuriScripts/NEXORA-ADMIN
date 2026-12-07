@@ -400,7 +400,7 @@ async function loadLicenses(silent=false){
  if(loadingLicenses)return;
  loadingLicenses=true;
  const pending=loadPendingQueue();
- try
+ try{
   const result=await api("/api/licenses");
   const serverLicenses=result.licenses||[];
   const combined=[...pending.map(p=>({...p,status:"pending_sync"})),...serverLicenses];

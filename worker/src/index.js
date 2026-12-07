@@ -202,6 +202,33 @@ async function deleteHashMappings(env, id) {
   } while (cursor);
 }
 
+async function getOrCreateLicenseRequest(env, requestId, buildRecord) {
+  const requestKey = "license-request:" + requestId;
+  let pending = await env.LICENSE_DB.get(requestKey, "json");
+
+  if (!pending) {
+    const created = await buildRecord();
+    pending = created;
+    // Store the request record first so a retry can finish the same operation
+    // if a later KV write or HTTP response fails.
+    await env.LICENSE_DB.put(requestKey, JSON.stringify(pending), { expirationTtl: 86400 });
+  }
+
+  const storageKey = "license:" + pending.id;
+  const existing = await env.LICENSE_DB.get(storageKey, "json");
+  if (!existing) {
+    await env.LICENSE_DB.put(storageKey, JSON.stringify(pending.record));
+  }
+  await env.LICENSE_DB.put("hash:" + pending.hash, pending.id);
+
+  const saved = await env.LICENSE_DB.get(storageKey, "json");
+  if (!saved) throw new Error("License record could not be confirmed after saving.");
+
+  const key = await decryptLicenseKey(saved, env.SESSION_SECRET);
+  if (!key) throw new Error("Saved license key could not be recovered.");
+  return { key, record: saved };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -228,10 +255,7 @@ export default {
 
       /* ADMIN LOGIN */
       if (request.method === "POST" && path === "/api/login") {
-        const body = await request.json().catch(() => null);
-        if (!body || typeof body !== "object") {
-          return json({ error: "Invalid JSON request body." }, 400, origin, env);
-        }
+        const body = await request.json();
         const password = String(body.password || "");
         if (!constantTimeEqual(password, env.ADMIN_PASSWORD)) {
           return json({ error: "Invalid password." }, 401, origin, env);
@@ -262,10 +286,7 @@ export default {
 
       /* PUBLIC LICENSE VALIDATION */
       if (request.method === "POST" && path === "/api/validate") {
-        const body = await request.json().catch(() => null);
-        if (!body || typeof body !== "object") {
-          return json({ valid: false, error: "Invalid JSON request body." }, 400, origin, env);
-        }
+        const body = await request.json();
         const key = String(body.key || "").trim();
         const deviceId = body.deviceId;
         if (!key || key.length > 100 || !validDeviceId(deviceId)) {
@@ -316,6 +337,8 @@ export default {
         if (reportedWindows) license.windows = reportedWindows;
         const now = new Date().toISOString();
         license.lastSeen = now;
+        // Validation counts as the initial presence signal; the client must
+        // continue sending /api/heartbeat to remain online.
         license.lastHeartbeat = now;
         await env.LICENSE_DB.put(storageKey, JSON.stringify(license));
 
@@ -332,10 +355,7 @@ export default {
 
       /* PUBLIC HEARTBEAT: only a currently bound device can update presence */
       if (request.method === "POST" && path === "/api/heartbeat") {
-        const body = await request.json().catch(() => null);
-        if (!body || typeof body !== "object") {
-          return json({ success: false, error: "Invalid JSON request body." }, 400, origin, env);
-        }
+        const body = await request.json();
         const key = String(body.key || "").trim();
         const deviceId = body.deviceId;
 
@@ -393,10 +413,7 @@ export default {
 
       /* GENERATE LICENSE */
       if (request.method === "POST" && path === "/api/licenses") {
-        const body = await request.json().catch(() => null);
-        if (!body || typeof body !== "object") {
-          return json({ error: "Invalid JSON request body." }, 400, origin, env);
-        }
+        const body = await request.json();
         const owner = String(body.owner || "").trim();
         const trial = body.trial === true;
         const lifetime = !trial && body.lifetime === true;
@@ -417,34 +434,41 @@ export default {
           return json({ error: "Validity must be 1–3650 days, or choose lifetime." }, 400, origin, env);
         }
 
-        const key = generateKey(trial);
-        const hash = await hashKey(key);
-        const encryptedKey = await encryptLicenseKey(key, env.SESSION_SECRET);
-        const id = crypto.randomUUID();
-        const now = new Date();
-        const expires = lifetime ? null : new Date(now.getTime() + days * 86400000);
-        const record = {
-          id, owner: trial ? "" : owner, trial, lifetime,
-          createdAt: now.toISOString(),
-          expiresAt: expires ? expires.toISOString() : null,
-          revoked: false,
-          deviceId: null,
-          deviceIds: trial ? [] : undefined,
-          deviceLimit: trial ? deviceLimit : 1,
-          deviceBoundAt: null,
-          cpu: null,
-          windows: null,
-          lastSeen: null,
-          lastHeartbeat: null,
-          ...encryptedKey
-        };
+        const requestId = String(body.requestId || "");
+        if (!/^[a-f0-9-]{36}$/i.test(requestId)) {
+          return json({ error: "A valid generation request ID is required. Refresh the admin page and try again." }, 400, origin, env);
+        }
 
-        await env.LICENSE_DB.put("license:" + id, JSON.stringify(record));
-        await env.LICENSE_DB.put("hash:" + hash, id);
+        const saved = await getOrCreateLicenseRequest(env, requestId, async () => {
+          const key = generateKey(trial);
+          const hash = await hashKey(key);
+          const encryptedKey = await encryptLicenseKey(key, env.SESSION_SECRET);
+          const id = crypto.randomUUID();
+          const now = new Date();
+          const expires = lifetime ? null : new Date(now.getTime() + days * 86400000);
+          const record = {
+            id, owner: trial ? "" : owner, trial, lifetime,
+            createdAt: now.toISOString(),
+            expiresAt: expires ? expires.toISOString() : null,
+            revoked: false,
+            deviceId: null,
+            deviceIds: trial ? [] : undefined,
+            deviceLimit: trial ? deviceLimit : 1,
+            deviceBoundAt: null,
+            cpu: null,
+            windows: null,
+            lastSeen: null,
+            lastHeartbeat: null,
+            generationRequestId: requestId,
+            ...encryptedKey
+          };
+          return { id, hash, record };
+        });
+
         return json({
           success: true,
-          key,
-          license: { ...record, status: "active", deviceBound: false, online: false }
+          key: saved.key,
+          license: { ...saved.record, status: "active", deviceBound: false, online: false }
         }, 201, origin, env);
       }
 
@@ -479,8 +503,12 @@ export default {
 
       return json({ error: "Endpoint not found." }, 404, origin, env);
     } catch (error) {
-      console.error("NEXORA API error:", error.message);
-      return json({ error: "Internal server error." }, 500, origin, env);
+      const errorId = crypto.randomUUID();
+      console.error("NEXORA API error [" + errorId + "]:", error);
+      return json({
+        error: "NEXORA API encountered a server error. If this happened during generation, retry using the same form; the request ID is designed to recover the same license instead of creating another.",
+        errorId
+      }, 500, origin, env);
     }
   }
 };

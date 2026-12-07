@@ -61,19 +61,19 @@ select{font:inherit}
 <div class="container">
 <header>
 <h1>NEXORA-ADMIN</h1>
-<small>ADMIN CONTROL CENTER / OBSIDIAN</small>
+<small>ADMIN CONTROL CENTER</small>
 </header>
 
 <section id="login" class="card">
 <h2>Administrator Authentication</h2>
-<p class="status">Authorized administrator access only.</p>
+<p class="status">Authorized administrator access only. If the API is temporarily unavailable, this browser can use previously enrolled offline access and cached license information.</p>
 <input id="password" type="password" placeholder="Administrator password" autocomplete="current-password">
 <button id="loginBtn" onclick="login()">AUTHENTICATE</button>
 <div id="loginStatus" class="status">System ready.</div>
 </section>
 
 <section id="dashboard" class="hidden">
-<div id="connectionNotice" class="card" style="border-color:#6b4b91"><h2>Backend Connection</h2><p id="connectionStatus" class="status">Checking NEXORA API connection...</p><button class="secondary" onclick="checkBackend()">RETRY CONNECTION</button></div>
+<div id="connectionNotice" class="card" style="border-color:#6b4b91"><h2>Backend Connection</h2><p id="connectionStatus" class="status">Checking NEXORA API connection...</p><p id="offlineNotice" class="status hidden">OFFLINE MODE: Showing the last saved license snapshot. License generation, revocation, unbinding, and deletion are disabled until the server returns.</p><button class="secondary" onclick="checkBackend()">RETRY CONNECTION</button></div>
 <div class="card">
 <h2>Dashboard Overview</h2>
 <p class="status">Administrator authenticated.</p>
@@ -143,12 +143,15 @@ select{font:inherit}
 
 const API="https://nexora-admin-api.creyyllaguno.workers.dev";
 const REFRESH_INTERVAL_MS=30000;
-let token=sessionStorage.getItem("nexora_session");
+let token=localStorage.getItem("nexora_session");
 let refreshTimer=null;
 let loadingLicenses=false;
 let pendingStandardRequestId=null;
 let pendingTrialRequestId=null;
 let backendAvailable=true;
+let offlineSession=localStorage.getItem("nexora_offline_session")==="1";
+const OFFLINE_AUTH_KEY="nexora_offline_auth_v1";
+const LICENSE_CACHE_KEY="nexora_license_snapshot_v1";
 
 function setBackendStatus(message,available=false){
  backendAvailable=available;
@@ -165,18 +168,59 @@ async function api(path,method="GET",body=null){
  try{
   response=await fetch(API+path,{method,headers,body:body===null?null:JSON.stringify(body),cache:"no-store"});
  }catch(error){
-  throw new Error("Cannot reach NEXORA API. Check the Worker deployment or connection. Your request may not have reached the server.");
+  const e=new Error("Cannot reach NEXORA API. Check the Worker deployment or connection.");e.status=0;throw e;
  }
  const raw=await response.text();
  let data={};
  try{data=raw?JSON.parse(raw):{};}catch{data={error:"The server returned an unreadable response."};}
  if(!response.ok){
-  if(response.status===401){token=null;sessionStorage.removeItem("nexora_session");}
-  if(response.status>=500) throw new Error(data.error||"NEXORA API is temporarily unavailable (HTTP "+response.status+").");
-  throw new Error(data.error||"HTTP "+response.status);
+  const e=new Error(data.error||"HTTP "+response.status);e.status=response.status;
+  if(response.status===401 && path!=="/api/login"){token=null;localStorage.removeItem("nexora_session");}
+  throw e;
  }
  return data;
 }
+function bytesToBase64(bytes){let binary="";for(const b of bytes)binary+=String.fromCharCode(b);return btoa(binary);}
+function base64ToBytes(value){return Uint8Array.from(atob(value),c=>c.charCodeAt(0));}
+async function offlinePasswordVerifier(password,saltB64){
+ const key=await crypto.subtle.importKey("raw",new TextEncoder().encode(password),"PBKDF2",false,["deriveBits"]);
+ const bits=await crypto.subtle.deriveBits({name:"PBKDF2",salt:base64ToBytes(saltB64),iterations:310000,hash:"SHA-256"},key,256);
+ return bytesToBase64(new Uint8Array(bits));
+}
+async function enrollOfflinePassword(password){
+ const salt=crypto.getRandomValues(new Uint8Array(16));
+ const saltB64=bytesToBase64(salt);
+ const verifier=await offlinePasswordVerifier(password,saltB64);
+ localStorage.setItem(OFFLINE_AUTH_KEY,JSON.stringify({salt:saltB64,verifier,createdAt:new Date().toISOString()}));
+}
+async function verifyOfflinePassword(password){
+ try{
+  const saved=JSON.parse(localStorage.getItem(OFFLINE_AUTH_KEY)||"null");
+  if(!saved||!saved.salt||!saved.verifier)return false;
+  const candidate=await offlinePasswordVerifier(password,saved.salt);
+  if(candidate.length!==saved.verifier.length)return false;
+  let diff=0;for(let i=0;i<candidate.length;i++)diff|=candidate.charCodeAt(i)^saved.verifier.charCodeAt(i);
+  return diff===0;
+ }catch{return false;}
+}
+function updateOfflineControls(){
+ const offline=!backendAvailable;
+ document.getElementById("offlineNotice")?.classList.toggle("hidden",!offline);
+ for(const selector of ['button[onclick="createLicense()"]','button[onclick="createTrialLicense()"]','button[onclick^="loadLicenses"]']){
+  document.querySelectorAll(selector).forEach(button=>button.disabled=offline);
+ }
+ document.querySelectorAll("#licenseRows button").forEach(button=>button.disabled=offline);
+}
+function restoreCachedSnapshot(){
+ try{
+  const cached=JSON.parse(localStorage.getItem(LICENSE_CACHE_KEY)||"null");
+  if(!cached||!Array.isArray(cached.licenses))return false;
+  renderLicenses(cached.licenses);
+  status("licenseStatus","OFFLINE SNAPSHOT — last saved "+new Date(cached.savedAt).toLocaleString()+". This data may be outdated.");
+  return true;
+ }catch{return false;}
+}
+
 function status(id,message){document.getElementById(id).textContent=message;}
 function showDashboard(){
  document.getElementById("login").classList.add("hidden");
@@ -202,57 +246,73 @@ async function login(){
  const button=document.getElementById("loginBtn");
  const password=document.getElementById("password").value;
  if(!password){status("loginStatus","Enter administrator password.");return;}
- button.disabled=true;status("loginStatus","Authenticating...");
+ button.disabled=true;status("loginStatus","Authenticating with NEXORA server...");
  try{
   const result=await api("/api/login","POST",{password});
   if(!result.token)throw new Error("Missing session token.");
-  token=result.token;sessionStorage.setItem("nexora_session",token);
+  token=result.token;localStorage.setItem("nexora_session",token);
+  offlineSession=false;localStorage.removeItem("nexora_offline_session");
+  await enrollOfflinePassword(password);
   document.getElementById("password").value="";
   await verifySession();
  }catch(error){
-  token=null;sessionStorage.removeItem("nexora_session");
-  status("loginStatus",error.message);
- }finally{button.disabled=false;}
+  if(error.status===0||error.status>=500){
+   const accepted=await verifyOfflinePassword(password);
+   if(accepted){
+    token=null;localStorage.removeItem("nexora_session");
+    offlineSession=true;localStorage.setItem("nexora_offline_session","1");
+    backendAvailable=false;showDashboard();setBackendStatus("SERVER OFFLINE — authenticated with this browser's saved offline verifier.",false);
+    const restored=restoreCachedSnapshot();
+    if(!restored)status("licenseStatus","No cached license snapshot yet. Reconnect to the server to load license information.");
+    status("loginStatus","Offline access granted. Server actions are disabled until reconnection.");
+    document.getElementById("password").value="";
+   }else{
+    status("loginStatus","SERVER OFFLINE. Offline access has not been enrolled on this browser yet. Connect once and log in successfully to enable it.");
+   }
+  }else{
+   status("loginStatus",error.message||"Authentication failed.");
+  }
+ }finally{button.disabled=false;updateOfflineControls();}
 }
 async function verifySession(){
  try{
   await api("/api/admin/me");
-  showDashboard();
-  setBackendStatus("Connected to NEXORA API. Admin session verified.",true);
+  offlineSession=false;localStorage.removeItem("nexora_offline_session");
+  showDashboard();setBackendStatus("Connected to NEXORA API. Admin session verified.",true);
   await loadLicenses();
  }catch(error){
-  if(!token){
-   showLogin();
-   status("loginStatus","Session verification failed: "+error.message);
-   return;
-  }
-  if(error.message==="Unauthorized."||!sessionStorage.getItem("nexora_session")){
-   token=null;sessionStorage.removeItem("nexora_session");showLogin();
-   status("loginStatus","Your admin session expired. Please authenticate again.");
-   return;
-  }
-  // A 5xx/network error does not prove that the saved session is invalid.
-  showDashboard();
-  setBackendStatus("API temporarily unavailable. Your dashboard stays open, but server actions may fail until the Worker recovers. "+error.message,false);
-  status("licenseStatus","Database is currently unavailable. Use RETRY CONNECTION when the API is back.");
+  if(error.status===401){token=null;localStorage.removeItem("nexora_session");showLogin();status("loginStatus","Your admin session expired. Please authenticate again.");return;}
+  if(token){showDashboard();backendAvailable=false;setBackendStatus("SERVER OFFLINE — saved server session retained. "+error.message,false);restoreCachedSnapshot();}
+  else{showLogin();status("loginStatus","Session verification failed: "+error.message);}
  }
 }
 
 async function checkBackend(){
- if(!token){status("connectionStatus","Please authenticate when the API is available.");return;}
- status("connectionStatus","Checking connection...");
+ status("connectionStatus","Checking NEXORA API...");
  try{
-  await api("/api/admin/me");
-  setBackendStatus("Connected to NEXORA API. Admin session verified.",true);
-  await loadLicenses();
+  if(offlineSession&&!token){
+   // A 401 from this protected endpoint proves the Worker is reachable; no credentials are sent.
+   await api("/api/admin/me");
+   setBackendStatus("Server reachable.",true);
+  }else{
+   if(!token){status("loginStatus","Please authenticate when the API is available.");return;}
+   await api("/api/admin/me");
+   setBackendStatus("Connected to NEXORA API. Admin session verified.",true);
+   await loadLicenses();
+  }
  }catch(error){
-  if(error.message==="Unauthorized."){
-   token=null;sessionStorage.removeItem("nexora_session");showLogin();
+  if(offlineSession&&!token&&error.status===401){
+   offlineSession=false;localStorage.removeItem("nexora_offline_session");
+   backendAvailable=true;showLogin();
+   status("loginStatus","SERVER ONLINE — enter the same administrator password to restore full server access.");
+  }else if(error.status===401){
+   token=null;localStorage.removeItem("nexora_session");showLogin();
    status("loginStatus","Session expired. Please authenticate again.");
   }else{
-   setBackendStatus("Still unavailable. Your dashboard remains open. "+error.message,false);
+   backendAvailable=false;setBackendStatus("SERVER OFFLINE — retrying automatically. "+error.message,false);
+   restoreCachedSnapshot();
   }
- }
+ }finally{updateOfflineControls();}
 }
 
 let lastGeneratedKey="";
@@ -276,6 +336,7 @@ function copyGeneratedKey(){if(lastGeneratedKey)copyText(lastGeneratedKey,docume
 function copyTrialKey(){if(lastTrialKey)copyText(lastTrialKey,document.querySelector("#trialGeneratedKey button"));}
 
 async function createLicense(){
+ if(!backendAvailable||offlineSession){status("createStatus","Cannot generate licenses while the server is offline.");return;}
  const button=document.querySelector('button[onclick="createLicense()"]');
  if(button)button.disabled=true;
  try{
@@ -290,17 +351,15 @@ async function createLicense(){
   if(!lastGeneratedKey)throw new Error("The server did not return the license key. Refresh the database before trying again.");
   document.getElementById("generatedKeyText").textContent=lastGeneratedKey;
   document.getElementById("generatedKey").classList.remove("hidden");
-  status("createStatus","LICENSE GENERATED
-Validity: "+(lifetime?"LIFETIME / UNLIMITED":"Expires: "+new Date(result.license.expiresAt).toLocaleString())+"
-Save the key securely; it is shown here and in the admin database.");
+  status("createStatus", "LICENSE GENERATED\\nValidity: "+(lifetime?"LIFETIME / UNLIMITED":"Expires: "+new Date(result.license.expiresAt).toLocaleString())+"\\nSave the key securely; it is shown here and in the admin database.");
   pendingStandardRequestId=null;
   document.getElementById("owner").value="";document.getElementById("days").value="";
   await loadLicenses();
- }catch(error){status("createStatus",error.message+"
-If this was a server error, keep the form unchanged and retry after the API recovers. The same request ID will be reused to reduce duplicate creation.");}
+ }catch(error){status("createStatus",error.message+"\\nIf this was a server error, keep the form unchanged and retry after the API recovers. The same request ID will be reused to reduce duplicate creation.");}
  finally{if(button)button.disabled=false;}
 }
 async function createTrialLicense(){
+ if(!backendAvailable||offlineSession){status("trialCreateStatus","Cannot generate trial licenses while the server is offline.");return;}
  const button=document.querySelector('button[onclick="createTrialLicense()"]');
  if(button)button.disabled=true;
  try{
@@ -314,17 +373,11 @@ async function createTrialLicense(){
   if(!lastTrialKey)throw new Error("The server did not return the trial key. Refresh the database before trying again.");
   document.getElementById("trialGeneratedKeyText").textContent=lastTrialKey;
   document.getElementById("trialGeneratedKey").classList.remove("hidden");
-  status("trialCreateStatus","TRIAL KEY GENERATED
-Format: NX-TRIAL-…
-Duration: "+days+" day(s)
-Device limit: "+deviceLimit+"
-Expires: "+new Date(result.license.expiresAt).toLocaleString()+"
-Save and share the key securely.");
+  status("trialCreateStatus", "TRIAL KEY GENERATED\\nFormat: NX-TRIAL-…\\nDuration: "+days+" day(s)\\nDevice limit: "+deviceLimit+"\\nExpires: "+new Date(result.license.expiresAt).toLocaleString()+"\\nSave and share the key securely.");
   pendingTrialRequestId=null;
   document.getElementById("trialDeviceLimit").value="1";
   await loadLicenses();
- }catch(error){status("trialCreateStatus",error.message+"
-If this was a server error, keep the settings unchanged and retry after the API recovers. The same request ID will be reused to reduce duplicate creation.");}
+ }catch(error){status("trialCreateStatus",error.message+"\\nIf this was a server error, keep the settings unchanged and retry after the API recovers. The same request ID will be reused to reduce duplicate creation.");}
  finally{if(button)button.disabled=false;}
 }
 
@@ -340,6 +393,19 @@ async function loadLicenses(silent=false){
  try{
   const result=await api("/api/licenses");
   const licenses=result.licenses||[];
+  const safeSnapshot=licenses.map(({licenseKey,keyEncrypted,keyIv,...rest})=>({...rest,offlineKeyHidden:true}));
+  localStorage.setItem(LICENSE_CACHE_KEY,JSON.stringify({licenses:safeSnapshot,savedAt:new Date().toISOString()}));
+  backendAvailable=true;updateOfflineControls();
+  renderLicenses(licenses);
+  status("licenseStatus",licenses.length+" license(s) loaded successfully. Last refreshed: "+new Date().toLocaleTimeString());
+ }catch(error){
+  backendAvailable=false;updateOfflineControls();
+  const restored=restoreCachedSnapshot();
+  if(!restored&&!silent)status("licenseStatus",error.message);
+  if(error.status===401 && !offlineSession){showLogin();status("loginStatus","Session expired. Please authenticate again.");}
+ }finally{loadingLicenses=false;}
+}
+function renderLicenses(licenses){
   const rows=document.getElementById("licenseRows");
   rows.replaceChildren();
   let active=0,bound=0,online=0;
@@ -359,7 +425,7 @@ async function loadLicenses(silent=false){
    const keyCell=document.createElement("td");
    const keyWrap=document.createElement("div");keyWrap.className="keycell";
    const keyText=document.createElement("span");keyText.className="keytext";
-   keyText.textContent=license.licenseKey||"Unavailable (legacy key)";
+   keyText.textContent=license.licenseKey||(license.offlineKeyHidden?"Hidden in offline snapshot":"Unavailable (legacy key)");
    keyWrap.appendChild(keyText);
    if(license.licenseKey){
     const copy=document.createElement("button");copy.className="secondary copykey";copy.textContent="COPY";
@@ -420,37 +486,37 @@ async function loadLicenses(silent=false){
   document.getElementById("activeCount").textContent=active;
   document.getElementById("onlineCount").textContent=online;
   document.getElementById("deviceCount").textContent=bound;
-  status("licenseStatus",licenses.length+" license(s) loaded successfully. Last refreshed: "+new Date().toLocaleTimeString());
- }catch(error){
-  if(!silent)status("licenseStatus",error.message);
-  if(error.message==="Unauthorized."){showLogin();status("loginStatus","Session expired. Please authenticate again.");}
- }finally{loadingLicenses=false;}
+  updateOfflineControls();
 }
 
 async function revokeLicense(id){
+ if(!backendAvailable||offlineSession){status("licenseStatus","Server actions are disabled in offline mode.");return;}
  if(!confirm("Permanently revoke this license?"))return;
  try{await api("/api/licenses/"+encodeURIComponent(id)+"/revoke","POST");status("licenseStatus","License revoked.");await loadLicenses();}
  catch(error){status("licenseStatus",error.message);}
 }
 async function unbindDevice(id){
+ if(!backendAvailable||offlineSession){status("licenseStatus","Server actions are disabled in offline mode.");return;}
  if(!confirm("Remove this license's registered device(s)?\nThe next successful activation will bind a device again."))return;
  try{await api("/api/licenses/"+encodeURIComponent(id)+"/unbind","POST");status("licenseStatus","Device binding reset.");await loadLicenses();}
  catch(error){status("licenseStatus",error.message);}
 }
 async function deleteLicense(id){
+ if(!backendAvailable||offlineSession){status("licenseStatus","Server actions are disabled in offline mode.");return;}
  if(!confirm("PERMANENTLY DELETE THIS EXPIRED OR REVOKED LICENSE?\n\nThis action cannot be undone."))return;
  try{await api("/api/licenses/"+encodeURIComponent(id),"DELETE");status("licenseStatus","License permanently deleted.");await loadLicenses();}
  catch(error){status("licenseStatus",error.message);}
 }
 async function logout(){
- try{await api("/api/logout","POST");}
- catch(error){console.error(error);}
- finally{
-  token=null;sessionStorage.removeItem("nexora_session");showLogin();
-  status("loginStatus","Logged out successfully.");
- }
+ if(token&&backendAvailable){try{await api("/api/logout","POST");}catch(error){console.error(error);}}
+ token=null;offlineSession=false;localStorage.removeItem("nexora_session");localStorage.removeItem("nexora_offline_session");
+ showLogin();status("loginStatus","Logged out. Offline access remains enrolled on this browser.");
 }
 if(token)verifySession();
+else if(offlineSession){showDashboard();backendAvailable=false;setBackendStatus("SERVER OFFLINE — restoring your saved offline session.",false);restoreCachedSnapshot();updateOfflineControls();checkBackend();}
+else{showLogin();}
+// Recheck server availability while the offline dashboard is open.
+setInterval(()=>{if(offlineSession&&!token)checkBackend();},30000);
 </script>
 </body>
 </html>
